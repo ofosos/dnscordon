@@ -1,11 +1,15 @@
 use std::cell::RefCell;
 use std::error::Error;
 use std::net::UdpSocket;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aya::EbpfLoader;
+use aya::maps::HashMap as AyaHashMap;
+use aya::maps::{Map, MapData};
 use mio::net::UdpSocket as MioUdpSocket;
 use mio::{Events, Interest, Poll, Token};
 
@@ -30,6 +34,15 @@ const UPSTREAM: &str = "9.9.9.9:53";
 const UPSTREAM_TIMEOUT_MS: u64 = 2000;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(UPSTREAM_TIMEOUT_MS);
 
+/// Directory in bpffs under which the eBPF maps and the matcher program
+/// are pinned (the maps themselves are declared `pinned` in the eBPF
+/// crate, i.e. `PinningType::ByName`, so the loader pins/reuses them here).
+const BPF_PIN_DIR: &str = "/sys/fs/bpf/dnscordon";
+
+/// Path of the compiled eBPF object (`dnscordon-ebpf` crate, built with
+/// `cargo +nightly build --target bpfel-unknown-none --release`).
+const EBPF_OBJECT: &str = "target/bpfel-unknown-none/release/dnscordon-ebpf";
+
 thread_local! {
     /// One UDP client socket per worker thread, connected to the upstream
     /// server with a read timeout. Workers never poll; they use plain
@@ -45,6 +58,77 @@ thread_local! {
             .expect("failed to set upstream read timeout");
         socket
     });
+}
+
+/// Handles to the eBPF kernel sets of answered IPv4/IPv6 addresses
+/// (the `dns_block_v4`/`dns_block_v6` hash maps of the eBPF object).
+/// Shared by all workers through `Arc<Mutex<...>>`.
+struct BlockLists {
+    v4: AyaHashMap<MapData, u32, u8>,
+    v6: AyaHashMap<MapData, u128, u8>,
+}
+
+/// Load the eBPF object, pin its maps under `BPF_PIN_DIR`, and return
+/// handles to the two hash sets. There are two paths to the maps:
+///
+/// 1. The object can be loaded (requires privileges + a built eBPF object):
+///    `EbpfLoader` creates the maps and, because they are declared `pinned`
+///    (`PinningType::ByName`) with `BPF_PIN_DIR` as the default pin
+///    directory, they are created (first run) or reused (subsequent runs,
+///    restarts of the resolver) at `/sys/fs/bpf/dnscordon/<map>`.
+/// 2. The maps are already pinned from a previous run and can be opened
+///    directly without loading any program (`MapData::from_pin`).
+///
+/// If neither works (e.g. no privileges / bpffs not writable), `None` is
+/// returned and address insertion is skipped; the resolver keeps working.
+fn load_block_lists() -> Option<BlockLists> {
+    let v4_path = PathBuf::from(BPF_PIN_DIR).join("dns_block_v4");
+    let v6_path = PathBuf::from(BPF_PIN_DIR).join("dns_block_v6");
+
+    // Path 2 first: if the maps are already pinned, open them without
+    // loading the program again.
+    if let (Ok(v4), Ok(v6)) = (MapData::from_pin(&v4_path), MapData::from_pin(&v6_path)) {
+        let (v4, v6) = (
+            AyaHashMap::try_from(Map::from_map_data(v4).ok()?).ok()?,
+            AyaHashMap::try_from(Map::from_map_data(v6).ok()?).ok()?,
+        );
+        eprintln!("eBPF: reusing pinned maps {BPF_PIN_DIR}/dns_block_v4 and dns_block_v6");
+        return Some(BlockLists { v4, v6 });
+    }
+
+    // Path 1: load the object; the maps get created and pinned by the loader.
+    let mut bpf = match EbpfLoader::new()
+        .default_map_pin_directory(BPF_PIN_DIR)
+        .load_file(EBPF_OBJECT)
+    {
+        Ok(bpf) => bpf,
+        Err(e) => {
+            eprintln!("eBPF: matcher program not loaded ({e}); answers are not fed to kernel sets");
+            return None;
+        }
+    };
+
+    let v4 = bpf
+        .take_map("dns_block_v4")
+        .and_then(|map| AyaHashMap::try_from(map).ok())
+        .expect("eBPF object must contain dns_block_v4");
+    let v6 = bpf
+        .take_map("dns_block_v6")
+        .and_then(|map| AyaHashMap::try_from(map).ok())
+        .expect("eBPF object must contain dns_block_v6");
+
+    // Pin the matcher program so it stays loaded and can be referenced
+    // from firewall rules by path (see FIREWALL.md).
+    match bpf.program_mut("dnscordon_match") {
+        Some(prog) => {
+            if let Err(e) = prog.pin(PathBuf::from(BPF_PIN_DIR).join("dnscordon_match")) {
+                eprintln!("eBPF: failed to pin program dnscordon_match: {e}");
+            }
+        }
+        None => eprintln!("eBPF: program dnscordon_match not found in object"),
+    }
+
+    Some(BlockLists { v4, v6 })
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -90,6 +174,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
         .expect("failed to spawn logger thread");
 
+    // Load the eBPF matcher and its pinned kernel sets (best effort:
+    // without privileges the resolver still works, just without the sets).
+    let block_lists = Arc::new(Mutex::new(load_block_lists()));
+
     let mut buffer = BytePacketBuffer::new();
 
     loop {
@@ -116,13 +204,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                     };
                     let tx = response_tx.clone();
                     let log_tx = log_tx.clone();
+                    let block_lists = Arc::clone(&block_lists);
 
                     pool.execute(move || {
                         // The worker forwards the query to the upstream server,
                         // waits for the answer, and passes it back to the main
                         // thread via the channel. If the upstream fails, the
                         // client gets a SERVFAIL echo of its own query.
-                        let answer = match handle_query(incoming.clone(), &log_tx) {
+                        let answer = match handle_query(incoming.clone(), &log_tx, &block_lists) {
                             Ok(answer) => answer,
                             Err(e) => {
                                 eprintln!("upstream query failed: {e}");
@@ -165,10 +254,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 /// Forward the query to the upstream server (const `UPSTREAM`), wait for
 /// its answer (up to `UPSTREAM_TIMEOUT`), deserialize it, and return it to
-/// the caller. The received packet is first handed to the logging thread.
+/// the caller. The received packet is first handed to the logging thread,
+/// and the answered addresses are added to the eBPF kernel sets.
 fn handle_query(
     incoming: IncomingDnsPacket,
     log_tx: &mpsc::Sender<IncomingDnsPacket>,
+    block_lists: &Arc<Mutex<Option<BlockLists>>>,
 ) -> Result<DnsPacket, Box<dyn Error>> {
     let _ = log_tx.send(incoming.clone());
 
@@ -204,6 +295,26 @@ fn handle_query(
         timestamp: incoming.timestamp,
         packet: resolved,
     });
+
+    // Feed the answered addresses into the eBPF kernel sets. Insertion is
+    // best effort: if the maps are unavailable (unprivileged run) the
+    // insertions are skipped and resolution continues unaffected.
+    if let Some(lists) = block_lists
+        .lock()
+        .expect("block list lock poisoned")
+        .as_mut()
+    {
+        for record in &answer.answers {
+            let result = match record {
+                DnsRecord::A { addr, .. } => lists.v4.insert(u32::from(*addr), 1, 0),
+                DnsRecord::AAAA { addr, .. } => lists.v6.insert(u128::from(*addr), 1, 0),
+                _ => Ok(()),
+            };
+            if let Err(e) = result {
+                eprintln!("eBPF: failed to insert address into kernel set: {e}");
+            }
+        }
+    }
 
     Ok(answer)
 }

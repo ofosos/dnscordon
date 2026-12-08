@@ -1,0 +1,23 @@
+[package]
+name = "dnscordon-ebpf"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aya-ebpf = "0.1.1"
+
+# This crate is a standalone workspace: it must not be built as part of the
+# userspace workspace, because it targets `bpfel-unknown-none` (tier 3, which
+# needs a nightly toolchain plus `bpf-linker`), e.g.:
+#
+#   rustup toolchain install nightly
+#   rustup component add rust-src --toolchain nightly
+#   cargo install bpf-linker
+#   cargo +nightly build --target bpfel-unknown-none --release
+#
+# The resulting object is picked up by the userspace binary from
+# `target/bpfel-unknown-none/release/dnscordon-ebpf` (see main.rs).
+[workspace]
+
+[profile.release]
+opt-level = 2
