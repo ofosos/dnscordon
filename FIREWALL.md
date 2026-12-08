@@ -42,9 +42,18 @@ reuses the already-pinned maps):
 # eBPF object (needs nightly + bpf-linker):
 rustup toolchain install nightly
 rustup component add rust-src --toolchain nightly
-cargo install bpf-linker
+# Install bpf-linker via cargo-binstall (prebuilt static binary).
+# NOTE: plain `cargo install bpf-linker` builds from source and requires a
+# matching LLVM development package (it links against the host LLVM and
+# needs `llvm-config` on PATH, e.g. llvm23-devel for the default llvm-23
+# feature) — without it the build fails with "could not find llvm-config".
+cargo install cargo-binstall --locked   # add --version 1.27.0 on older rustc
+cargo binstall -y bpf-linker
+# `-Zbuild-std=core` is required: bpfel-unknown-none is a tier-3 target
+# without prebuilt core, so core (and compiler_builtins) must be built from
+# source — this is also why the nightly toolchain + rust-src are needed.
 cargo +nightly build --manifest-path dnscordon-ebpf/Cargo.toml \
-    --target bpfel-unknown-none --release
+    --target bpfel-unknown-none --release -Zbuild-std=core
 
 # Run the resolver (root, so it can load/pin the object and bind :53):
 sudo mkdir -p /sys/fs/bpf/dnscordon

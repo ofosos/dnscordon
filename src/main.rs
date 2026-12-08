@@ -40,8 +40,8 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(UPSTREAM_TIMEOUT_MS);
 const BPF_PIN_DIR: &str = "/sys/fs/bpf/dnscordon";
 
 /// Path of the compiled eBPF object (`dnscordon-ebpf` crate, built with
-/// `cargo +nightly build --target bpfel-unknown-none --release`).
-const EBPF_OBJECT: &str = "target/bpfel-unknown-none/release/dnscordon-ebpf";
+/// `cargo +nightly build --target bpfel-unknown-none --release -Zbuild-std=core`).
+const EBPF_OBJECT: &str = "dnscordon-ebpf/target/bpfel-unknown-none/release/dnscordon-ebpf";
 
 thread_local! {
     /// One UDP client socket per worker thread, connected to the upstream
