@@ -655,6 +655,16 @@ impl DnsPacket {
     }
 
     pub fn write(&mut self, buffer: &mut BytePacketBuffer) -> Result<()> {
+        // Drop records we cannot serialize (e.g. the EDNS OPT pseudo-record
+        // parsed as UNKNOWN): otherwise the header would announce more
+        // entries than are actually written, producing a malformed message.
+        self.answers
+            .retain(|rec| !matches!(rec, DnsRecord::UNKNOWN { .. }));
+        self.authorities
+            .retain(|rec| !matches!(rec, DnsRecord::UNKNOWN { .. }));
+        self.resources
+            .retain(|rec| !matches!(rec, DnsRecord::UNKNOWN { .. }));
+
         self.header.questions = self.questions.len() as u16;
         self.header.answers = self.answers.len() as u16;
         self.header.authoritative_entries = self.authorities.len() as u16;

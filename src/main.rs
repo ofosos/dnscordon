@@ -1,13 +1,15 @@
+use std::cell::RefCell;
 use std::error::Error;
+use std::net::UdpSocket;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mio::net::UdpSocket;
+use mio::net::UdpSocket as MioUdpSocket;
 use mio::{Events, Interest, Poll, Token};
 
-use dnscordon::{BytePacketBuffer, DnsPacket, DnsRecord, IncomingDnsPacket, QueryType};
+use dnscordon::{BytePacketBuffer, DnsPacket, DnsRecord, IncomingDnsPacket, QueryType, ResultCode};
 
 /// Token identifying the listening UDP socket in the mio poll registry.
 const SERVER: Token = Token(0);
@@ -20,12 +22,37 @@ const RESPONSE: Token = Token(1);
 /// Number of worker threads in the pool.
 const NUM_WORKERS: usize = 4;
 
+/// Upstream recursive DNS server the queries are forwarded to.
+const UPSTREAM: &str = "9.9.9.9:53";
+
+/// Timeout for upstream responses, in milliseconds. The whole tunable
+/// expression is const, so adjusting this single value adjusts the timeout.
+const UPSTREAM_TIMEOUT_MS: u64 = 2000;
+const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(UPSTREAM_TIMEOUT_MS);
+
+thread_local! {
+    /// One UDP client socket per worker thread, connected to the upstream
+    /// server with a read timeout. Workers never poll; they use plain
+    /// blocking I/O instead.
+    static UPSTREAM_SOCKET: RefCell<UdpSocket> = RefCell::new({
+        let socket = UdpSocket::bind("0.0.0.0:0")
+            .expect("failed to bind upstream client socket");
+        socket
+            .connect(UPSTREAM)
+            .expect("failed to connect upstream client socket");
+        socket
+            .set_read_timeout(Some(UPSTREAM_TIMEOUT))
+            .expect("failed to set upstream read timeout");
+        socket
+    });
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let mut poll = Poll::new()?;
     let mut events = Events::with_capacity(128);
 
-    let addr_server = "127.0.0.1:53".parse()?;
-    let mut server = UdpSocket::bind(addr_server)?;
+    let addr_server = "127.0.0.1:5353".parse()?;
+    let mut server = MioUdpSocket::bind(addr_server)?;
 
     // Fire-and-forget logging channel: workers (via `handle_query`) write
     // received packets into it, and a single dedicated thread reads them.
@@ -91,9 +118,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let log_tx = log_tx.clone();
 
                     pool.execute(move || {
-                        // The worker runs the (empty) mock resolver and passes
-                        // the query back to the main thread via the channel.
-                        let answer = handle_query(incoming.clone(), &log_tx);
+                        // The worker forwards the query to the upstream server,
+                        // waits for the answer, and passes it back to the main
+                        // thread via the channel. If the upstream fails, the
+                        // client gets a SERVFAIL echo of its own query.
+                        let answer = match handle_query(incoming.clone(), &log_tx) {
+                            Ok(answer) => answer,
+                            Err(e) => {
+                                eprintln!("upstream query failed: {e}");
+                                let mut fallback = incoming.packet;
+                                fallback.header.response = true;
+                                fallback.header.rescode = ResultCode::SERVFAIL;
+                                fallback
+                            }
+                        };
                         tx.send(IncomingDnsPacket {
                             source: incoming.source,
                             timestamp: incoming.timestamp,
@@ -125,17 +163,49 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// Placeholder resolver: the mock simply echoes the query back, marked as a
-/// response, and forwards the received packet to the logging thread.
-/// This is where real resolution logic would live later.
+/// Forward the query to the upstream server (const `UPSTREAM`), wait for
+/// its answer (up to `UPSTREAM_TIMEOUT`), deserialize it, and return it to
+/// the caller. The received packet is first handed to the logging thread.
 fn handle_query(
-    mut incoming: IncomingDnsPacket,
+    incoming: IncomingDnsPacket,
     log_tx: &mpsc::Sender<IncomingDnsPacket>,
-) -> DnsPacket {
+) -> Result<DnsPacket, Box<dyn Error>> {
     let _ = log_tx.send(incoming.clone());
-    incoming.packet.header.response = true;
-    incoming.packet.header.recursion_available = true;
-    incoming.packet
+
+    let mut query = incoming.packet;
+    query.header.recursion_desired = true;
+
+    // Serialize the query for the upstream.
+    let mut out_buffer = BytePacketBuffer::new();
+    query.write(&mut out_buffer)?;
+
+    // One UDP client socket per worker thread (thread-local), connected to
+    // the upstream, with a read timeout: `recv` below fails once the timeout
+    // elapses.
+    let answer = UPSTREAM_SOCKET.with(|socket| {
+        let socket = socket.borrow();
+        socket.send(&out_buffer.buf[..out_buffer.pos])?;
+
+        let mut in_buffer = BytePacketBuffer::new();
+        socket.recv(&mut in_buffer.buf)?;
+
+        DnsPacket::from_buffer(&mut in_buffer)
+    })?;
+
+    // Also forward the resolved records to the logger so the log output
+    // contains the qname and the formatted IP addresses. Only the answer
+    // records are sent: the client's query (with the qname) was already
+    // logged above, and the upstream answer merely echoes the question
+    // section.
+    let mut resolved = DnsPacket::new();
+    resolved.answers = answer.answers.clone();
+    let _ = log_tx.send(IncomingDnsPacket {
+        source: incoming.source,
+        timestamp: incoming.timestamp,
+        packet: resolved,
+    });
+
+    Ok(answer)
 }
 
 /// Echo the qname and payload (A/AAAA addresses) of a received packet to
