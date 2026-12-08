@@ -1,10 +1,9 @@
-use std::net::SocketAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
+use std::net::SocketAddr;
 
 type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
-
 
 pub struct BytePacketBuffer {
     pub buf: [u8; 512],
@@ -683,5 +682,6 @@ impl DnsPacket {
 #[derive(Clone, Debug)]
 pub struct IncomingDnsPacket {
     pub source: SocketAddr,
+    pub timestamp: u128,
     pub packet: DnsPacket,
 }
