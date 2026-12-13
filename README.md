@@ -17,6 +17,8 @@ DNS upstream.
 
 Let's make life a bit harder for malware authors.
 
+This is an AI coded proof-of-concept, in need for additional QA.
+
 ## Try it
 
 Make sure BPF-FS is mounted and create the dnscordon directory.
