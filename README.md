@@ -15,7 +15,7 @@ $ cargo build
 $ sudo target/debug/dnscordon
 ```
 
-Enable IP tables filtering for output packets.
+Enable IP tables/NFT filtering for output packets.
 
 ```
 $ sudo iptables-nft -A OUTPUT -m bpf --object-pinned /sys/fs/bpf/dnscordon/dnscordon_match -j ACCEPT
