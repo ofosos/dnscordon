@@ -44,3 +44,7 @@ $ sudo iptables-nft -A OUTPUT -p udp --dport 123 -j ACCEPT
 $ sudo iptables-nft -A OUTPUT -p udp --sport 123 -j ACCEPT
 $ sudo iptables-nft -P OUTPUT DROP
 ```
+
+Traffic to an IP which was not returned in a DNS response will be
+blocked. It's a good idea to point your system resolver to `127.0.0.1`
+to continue surfing (or what you do).
