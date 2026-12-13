@@ -27,6 +27,17 @@ Make sure BPF-FS is mounted and create the dnscordon directory.
 $ sudo mkdir /sys/fs/bpf/dnscordon
 ```
 
+Build the eBPF code in `dnscordon-ebpf`.
+
+```
+$ rustup toolchain install nightly
+$ rustup component add rust-src --toolchain nightly
+$ cargo install cargo-binstall --locked   # add --version 1.27.0 on older rustc
+$ cargo binstall -y bpf-linker
+$ cargo +nightly build --manifest-path dnscordon-ebpf/Cargo.toml \
+    --target bpfel-unknown-none --release -Zbuild-std=core
+```
+
 Build and run the dnscordon service.
 
 ```
