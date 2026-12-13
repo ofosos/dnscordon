@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
@@ -8,6 +9,9 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct BytePacketBuffer {
     pub buf: [u8; 512],
     pub pos: usize,
+    /// Offsets at which name suffixes have already been written into
+    /// `buf`, used by `write_qname` to emit RFC 1035 compression pointers.
+    name_offsets: HashMap<String, usize>,
 }
 
 impl BytePacketBuffer {
@@ -15,6 +19,7 @@ impl BytePacketBuffer {
         BytePacketBuffer {
             buf: [0; 512],
             pos: 0,
+            name_offsets: HashMap::new(),
         }
     }
 
@@ -164,16 +169,43 @@ impl BytePacketBuffer {
         Ok(())
     }
 
+    /// Write `qname` as a sequence of labels, using RFC 1035 section 4.1.4
+    /// name compression: whenever a suffix of this name has already been
+    /// written into the buffer, a 2-byte pointer to it is emitted instead
+    /// of writing the remaining labels again. This is what keeps responses
+    /// with many records under the fixed 512-byte limit.
     fn write_qname(&mut self, qname: &str) -> Result<()> {
-        for label in qname.split('.') {
-            let len = label.len();
-            if len > 0x3f {
+        // Empty labels (e.g. from a trailing dot) are skipped; a name that
+        // is empty overall is the root name, encoded as a single zero byte.
+        let labels: Vec<&str> = qname.split('.').filter(|label| !label.is_empty()).collect();
+        if labels.is_empty() {
+            return self.write_u8(0);
+        }
+
+        for label in &labels {
+            if label.len() > 0x3f {
                 return Err("Single label exceeds 63 characters of length".into());
             }
+        }
 
-            self.write_u8(len as u8)?;
-            for b in label.as_bytes() {
-                self.write_u8(*b)?;
+        for (i, label) in labels.iter().enumerate() {
+            // If a previously written name shares the remaining suffix,
+            // point at it and stop: no further labels are needed.
+            let suffix = labels[i..].join(".");
+            if let Some(&offset) = self.name_offsets.get(&suffix) {
+                return self.write_u16(0xC000 | offset as u16);
+            }
+
+            // Remember where this suffix starts so later names can point
+            // at it. Offsets above 0x3FFF cannot be encoded in the 14-bit
+            // pointer, so such suffixes are simply never compressed.
+            if self.pos < 0x4000 {
+                self.name_offsets.insert(suffix, self.pos);
+            }
+
+            self.write_u8(label.len() as u8)?;
+            for byte in label.as_bytes() {
+                self.write_u8(*byte)?;
             }
         }
 
@@ -608,6 +640,48 @@ impl DnsRecord {
     }
 }
 
+/// Whether an error is the fixed 512-byte buffer running out of space.
+/// Overflow is handled by truncation (TC bit) instead of propagation, so
+/// that one oversized packet can never take the resolver down.
+fn is_overflow(e: &Error) -> bool {
+    e.to_string() == "End of buffer"
+}
+
+/// Write one section (questions/answers/authorities/resources) of a
+/// packet into `buffer`.
+///
+/// The first item that no longer fits rewinds the buffer to that item's
+/// start and sets `truncated`; no further items are written, so the caller
+/// can patch the header counts and set the TC bit. Errors that are not
+/// overflow (e.g. a single label longer than 63 characters) propagate.
+fn write_section<T, R, F>(
+    items: &[T],
+    mut write: F,
+    buffer: &mut BytePacketBuffer,
+    truncated: &mut bool,
+    count: &mut u16,
+) -> Result<()>
+where
+    F: FnMut(&T, &mut BytePacketBuffer) -> Result<R>,
+{
+    for item in items {
+        if *truncated {
+            break;
+        }
+        let start = buffer.pos();
+        match write(item, buffer) {
+            Ok(_) => *count += 1,
+            Err(e) if is_overflow(&e) => {
+                buffer.seek(start)?;
+                *truncated = true;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct DnsPacket {
     pub header: DnsHeader,
@@ -665,24 +739,69 @@ impl DnsPacket {
         self.resources
             .retain(|rec| !matches!(rec, DnsRecord::UNKNOWN { .. }));
 
+        // The header is written first with the full section lengths; if a
+        // section item then overflows the fixed 512-byte buffer, the counts
+        // are patched and the TC (truncated) bit is set below, telling the
+        // client to retry over TCP (RFC 1035, section 4.2.1).
+        let header_start = buffer.pos();
+
         self.header.questions = self.questions.len() as u16;
         self.header.answers = self.answers.len() as u16;
         self.header.authoritative_entries = self.authorities.len() as u16;
         self.header.resource_entries = self.resources.len() as u16;
+        self.header.truncated_message = false;
 
         self.header.write(buffer)?;
 
-        for question in &self.questions {
-            question.write(buffer)?;
-        }
-        for rec in &self.answers {
-            rec.write(buffer)?;
-        }
-        for rec in &self.authorities {
-            rec.write(buffer)?;
-        }
-        for rec in &self.resources {
-            rec.write(buffer)?;
+        let mut truncated = false;
+        let mut counts = [0u16; 4];
+
+        write_section(
+            &self.questions,
+            DnsQuestion::write,
+            buffer,
+            &mut truncated,
+            &mut counts[0],
+        )?;
+        write_section(
+            &self.answers,
+            DnsRecord::write,
+            buffer,
+            &mut truncated,
+            &mut counts[1],
+        )?;
+        write_section(
+            &self.authorities,
+            DnsRecord::write,
+            buffer,
+            &mut truncated,
+            &mut counts[2],
+        )?;
+        write_section(
+            &self.resources,
+            DnsRecord::write,
+            buffer,
+            &mut truncated,
+            &mut counts[3],
+        )?;
+
+        if truncated {
+            self.header.truncated_message = true;
+            self.header.questions = counts[0];
+            self.header.answers = counts[1];
+            self.header.authoritative_entries = counts[2];
+            self.header.resource_entries = counts[3];
+
+            // Patch the already-written header bytes in place: the section
+            // counts and the TC bit (bit 1 of the flags byte, at
+            // header_start + 2). The header layout is id(2) flags(2)
+            // qd(2) an(2) ns(2) ar(2).
+            let flags = buffer.get(header_start + 2)?;
+            buffer.set(header_start + 2, flags | 0b10)?;
+            buffer.set_u16(header_start + 4, counts[0])?;
+            buffer.set_u16(header_start + 6, counts[1])?;
+            buffer.set_u16(header_start + 8, counts[2])?;
+            buffer.set_u16(header_start + 10, counts[3])?;
         }
 
         Ok(())

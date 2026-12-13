@@ -3,7 +3,9 @@ name = "dnscordon" # the name of the package
 version = "0.1.0"    # the current version, obeying semver
 edition = "2024"
 
+debug = true
+
 [dependencies]
 aya = "0.14.0"
+getrandom = "0.3"
 mio = { version = "1.2.5", features = ["net", "os-poll"] }
-mio_channel = "0.2.0"
